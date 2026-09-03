@@ -508,6 +508,63 @@ class TestCausalConv1dChainVerify(CustomTestCase):
 
         self.assertEqual(out.transpose(1, 2).view(seq_len, -1).shape, (seq_len, dim))
 
+    def test_verify_matches_cpp_decode_kernel(self):
+        """Replaying the C++ decode kernel token by token is the only oracle for
+        the verify rewrite that shares no code with it."""
+        from sgl_kernel.mamba import causal_conv1d_update_cpu
+
+        torch.manual_seed(0)
+        dtype = torch.bfloat16
+        batch, dim, width, lines = 2, 128, 4, 6
+        cache_idx = torch.tensor([0, 3], dtype=torch.int32)
+
+        for draft_token_num in (1, 4):
+            with self.subTest(draft_token_num=draft_token_num):
+                x = torch.randn(batch, dim, draft_token_num, dtype=dtype)
+                base_state = torch.randn(lines, dim, width - 1, dtype=dtype)
+                weight = torch.randn(dim, width, dtype=dtype) * 0.5
+                bias = torch.randn(dim, dtype=dtype)
+
+                verify_state = base_state.clone()
+                window = torch.zeros(
+                    lines, draft_token_num, dim, width - 1, dtype=dtype
+                )
+                out = causal_conv1d_update_cpu(
+                    x,
+                    verify_state,
+                    weight,
+                    bias,
+                    "silu",
+                    cache_idx,
+                    intermediate_conv_window=window,
+                    intermediate_state_indices=torch.arange(batch, dtype=torch.int32),
+                    retrieve_next_token=None,
+                    retrieve_next_sibling=None,
+                    retrieve_parent_token=None,
+                )
+
+                decode_state = base_state.clone()
+                for t in range(draft_token_num):
+                    ref = causal_conv1d_update_cpu(
+                        x[:, :, t].contiguous(),
+                        decode_state,
+                        weight,
+                        bias,
+                        "silu",
+                        cache_idx,
+                    )
+                    torch.testing.assert_close(out[:, :, t], ref, rtol=5e-2, atol=5e-2)
+                    for req in range(batch):
+                        torch.testing.assert_close(
+                            window[req, t],
+                            decode_state[cache_idx[req]],
+                            rtol=5e-2,
+                            atol=5e-2,
+                        )
+                torch.testing.assert_close(
+                    verify_state, decode_state, rtol=5e-2, atol=5e-2
+                )
+
     def test_tree_draft_is_rejected(self):
         """The chain collapse is only valid without siblings; a real EAGLE tree
         must not silently get chain semantics."""
