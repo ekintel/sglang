@@ -253,7 +253,9 @@ def fused_sigmoid_gating_delta_rule_update_cpu(
     scratch = initial_state_source[state_idx].contiguous()
     step_state_indices = torch.arange(batch, dtype=torch.int32, device=q.device)
     step_cu_seqlens = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
-    window_idx = intermediate_state_indices.to(torch.int64)
+    # The caller hands over the whole pool-sized table; the kernel reads it
+    # positionally per request, so only the first `batch` rows are ours.
+    window_idx = intermediate_state_indices[:batch].to(torch.int64)
 
     core_attn_out = q.new_empty((1, q.shape[1], v.shape[2], v.shape[3]))
     for t in range(steps):
