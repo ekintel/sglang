@@ -95,8 +95,18 @@ def _causal_conv1d_update_cpu_verify(
     with directly, so it has to do the arithmetic.
     """
     seq_len = mixed_qkv.size(-1)
+    width = conv_weights.size(-1)
     cache_idx = conv_state_indices.to(torch.int64)
     window_idx = intermediate_state_indices.to(torch.int64)
+
+    # The decode kernel appends the raw input to the state, so the state after
+    # token t is just the width-1 window of [initial_state, block] ending at t.
+    # Batching them avoids one index_put_ per token, which costs ~12us
+    # regardless of how few bytes it moves.
+    extended = torch.cat([conv_states[cache_idx], mixed_qkv], dim=-1)
+    intermediate_conv_window[window_idx, :seq_len] = extended.unfold(-1, width - 1, 1)[
+        :, :, 1:
+    ].permute(0, 2, 1, 3)
 
     # Roll a scratch copy so the real pool only sees the final state.
     scratch = conv_states[cache_idx].contiguous()
@@ -117,7 +127,6 @@ def _causal_conv1d_update_cpu_verify(
             -1,
             True,
         )
-        intermediate_conv_window[window_idx, t] = scratch
 
     conv_states[cache_idx] = scratch
 
