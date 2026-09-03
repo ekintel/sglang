@@ -326,47 +326,39 @@ class TestCausalConv1d(CustomTestCase):
         )
 
 
-def chain_verify_ref(x, history, weight, bias, activation):
+def chain_verify_window_ref(x, history, width):
     """Per-token ancestor walk, transcribed from the Triton
     ``_causal_conv1d_update_kernel`` tree branch.
 
-    For each step the kernel multiplies the token by the last weight column,
-    its parent by the previous column, and so on; once the walk runs off the
-    front of the draft block it reads the prior conv-state columns
-    (``col[W-2]``, ``col[W-3]``, ...). It also stores the j-th ancestor into
-    window slot ``W - j - 2``. This spells that out with Python loops so the
-    vectorized CPU path is checked against a different formulation.
+    The kernel stores the j-th ancestor of each step into window slot
+    ``W - j - 2``; once the walk runs off the front of the draft block it reads
+    the prior conv-state columns. Spelled out with Python loops so the CPU
+    path's window layout is checked against a different formulation. The
+    arithmetic itself is not modelled here -- the C++ kernel consumes a
+    VNNI-prepacked weight, so a plain-weight reference cannot reproduce it;
+    ``test_verify_matches_cpp_decode_kernel`` covers that instead.
     """
     batch, dim, seqlen = x.shape
-    width = weight.shape[1]
-    out = torch.zeros((batch, dim, seqlen), dtype=torch.float32)
     window = torch.zeros((batch, seqlen, dim, width - 1), dtype=x.dtype)
     for b in range(batch):
         for t in range(seqlen):
-            acc = torch.zeros(dim, dtype=torch.float32)
-            if bias is not None:
-                acc += bias.float()
             for j in range(width):
                 idx = t - j
                 # idx < 0 walks off the block into the conv-state history.
                 val = x[b, :, idx] if idx >= 0 else history[b, :, idx + width - 1]
-                acc += val.float() * weight[:, width - 1 - j].float()
                 if width - j - 2 >= 0:
                     window[b, t, :, width - j - 2] = val
-            out[b, :, t] = acc
-    if activation in ("silu", "swish"):
-        out = F.silu(out)
     final_state = torch.cat([history, x], dim=-1)[:, :, seqlen:]
-    return out.to(x.dtype), window, final_state
+    return window, final_state
 
 
 class TestCausalConv1dChainVerify(CustomTestCase):
     """Covers the DFlash target-verify path of ``causal_conv1d_update_cpu``.
 
     DFlash drafts a linear chain, so the kernel's parent walk collapses into a
-    rolling window. The CPU path exploits that with a single grouped conv plus
-    an ``unfold``; these cases pin the resulting index math (window layout,
-    conv alignment, state roll, parent ids) against the naive walk.
+    rolling window and the block becomes the decode kernel replayed token by
+    token. These cases pin the index math (window layout, state roll, parent
+    ids, cache-slot targeting) and the arithmetic against that kernel.
     """
 
     @parametrize(
@@ -405,7 +397,7 @@ class TestCausalConv1dChainVerify(CustomTestCase):
         retrieve_next_sibling = torch.full((batch, draft_token_num), -1)
         retrieve_parent_token = torch.empty_like(retrieve_next_token)
 
-        out = causal_conv1d_update_cpu(
+        causal_conv1d_update_cpu(
             x,
             conv_states,
             weight,
@@ -419,12 +411,8 @@ class TestCausalConv1dChainVerify(CustomTestCase):
             retrieve_parent_token=retrieve_parent_token,
         )
 
-        out_ref, window_ref, state_ref = chain_verify_ref(
-            x, history, weight, bias, "silu"
-        )
+        window_ref, state_ref = chain_verify_window_ref(x, history, width)
 
-        atol = rtol = precision[dtype]
-        torch.testing.assert_close(out, out_ref, atol=atol, rtol=rtol)
         torch.testing.assert_close(
             window_buf[intermediate_state_indices.long()], window_ref
         )

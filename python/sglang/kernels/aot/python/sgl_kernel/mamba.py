@@ -88,40 +88,38 @@ def _causal_conv1d_update_cpu_verify(
 ):
     """Target-verify conv over a linear draft chain.
 
-    Mirrors the Triton `_causal_conv1d_update_kernel`: with DFlash's chain
-    metadata (``retrieve_next_token[t] == t + 1``, no siblings) the kernel's
-    parent walk degenerates to a rolling window, so the whole draft block is a
-    single grouped convolution over ``[history, x]``.
+    With DFlash's chain metadata (``retrieve_next_token[t] == t + 1``, no
+    siblings) the Triton kernel's parent walk degenerates to a rolling window,
+    so the block is just the decode kernel replayed token by token. The C++
+    kernel takes a VNNI-prepacked weight whose layout torch cannot convolve
+    with directly, so it has to do the arithmetic.
     """
-    width = conv_weights.size(-1)
-    hist_len = width - 1
     seq_len = mixed_qkv.size(-1)
     cache_idx = conv_state_indices.to(torch.int64)
+    window_idx = intermediate_state_indices.to(torch.int64)
 
-    history = conv_states[cache_idx][:, :, :hist_len]
-    xs = torch.cat([history, mixed_qkv], dim=-1)
-
-    out = torch.nn.functional.conv1d(
-        xs.float(),
-        conv_weights.float().unsqueeze(1),
-        None if bias is None else bias.float(),
-        groups=conv_weights.size(0),
+    # Roll a scratch copy so the real pool only sees the final state.
+    scratch = conv_states[cache_idx].contiguous()
+    step_state_indices = torch.arange(
+        cache_idx.numel(), dtype=torch.int32, device=mixed_qkv.device
     )
-    if activation in ("silu", "swish"):
-        out = torch.nn.functional.silu(out)
-    # The Triton kernel returns torch.empty_like(x), preserving the caller's
-    # transposed layout; it then does .transpose(1, 2).view(...).
+
     result = torch.empty_like(mixed_qkv)
-    result.copy_(out)
+    for t in range(seq_len):
+        result[:, :, t] = torch.ops.sgl_kernel.causal_conv1d_update_cpu(
+            mixed_qkv[:, :, t].contiguous(),
+            scratch,
+            conv_weights,
+            bias,
+            activation in ("silu", "swish"),
+            None,
+            step_state_indices,
+            -1,
+            True,
+        )
+        intermediate_conv_window[window_idx, t] = scratch
 
-    # Window after consuming step t is xs[..., t + 1 : t + width], laid out as
-    # [cache line, step, dim, width - 1].
-    windows = xs.unfold(-1, hist_len, 1)[:, :, 1 : seq_len + 1, :]
-    intermediate_conv_window[intermediate_state_indices.to(torch.int64)] = (
-        windows.permute(0, 2, 1, 3)
-    )
-
-    conv_states[cache_idx, :, :hist_len] = xs[:, :, seq_len:]
+    conv_states[cache_idx] = scratch
 
     if retrieve_parent_token is not None:
         # The Triton kernel fuses this; downstream GDN verify reads it.
