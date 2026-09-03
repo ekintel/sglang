@@ -475,6 +475,39 @@ class TestCausalConv1dChainVerify(CustomTestCase):
             window_buf[untouched_window], before_window[untouched_window]
         )
 
+    def test_output_layout_allows_caller_transpose_view(self):
+        """The GDN backend does ``out.transpose(1, 2).view(seq_len, -1)``, which
+        only works if the output keeps the caller's transposed strides (the
+        Triton kernel returns ``torch.empty_like(x)``). A plain [B, D, T]
+        contiguous result raises "view size is not compatible"."""
+        from sgl_kernel.mamba import causal_conv1d_update_cpu
+
+        dtype = torch.bfloat16
+        batch, dim, draft_token_num, width = 2, 96, 8, 4
+        seq_len = batch * draft_token_num
+
+        # Exactly how gdn_backend builds the input.
+        packed = torch.randn(seq_len, dim, dtype=dtype)
+        mixed_qkv = packed.view(batch, draft_token_num, -1).transpose(1, 2)
+
+        out = causal_conv1d_update_cpu(
+            mixed_qkv,
+            torch.randn(4, dim, width - 1, dtype=dtype),
+            torch.randn(dim, width, dtype=dtype),
+            None,
+            "silu",
+            torch.zeros(batch, dtype=torch.int32),
+            intermediate_conv_window=torch.zeros(
+                4, draft_token_num, dim, width - 1, dtype=dtype
+            ),
+            intermediate_state_indices=torch.arange(batch, dtype=torch.int32),
+            retrieve_next_token=None,
+            retrieve_next_sibling=None,
+            retrieve_parent_token=None,
+        )
+
+        self.assertEqual(out.transpose(1, 2).view(seq_len, -1).shape, (seq_len, dim))
+
     def test_tree_draft_is_rejected(self):
         """The chain collapse is only valid without siblings; a real EAGLE tree
         must not silently get chain semantics."""

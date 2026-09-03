@@ -109,7 +109,10 @@ def _causal_conv1d_update_cpu_verify(
     )
     if activation in ("silu", "swish"):
         out = torch.nn.functional.silu(out)
-    out = out.to(mixed_qkv.dtype)
+    # The Triton kernel returns torch.empty_like(x), preserving the caller's
+    # transposed layout; it then does .transpose(1, 2).view(...).
+    result = torch.empty_like(mixed_qkv)
+    result.copy_(out)
 
     # Window after consuming step t is xs[..., t + 1 : t + width], laid out as
     # [cache line, step, dim, width - 1].
@@ -129,7 +132,7 @@ def _causal_conv1d_update_cpu_verify(
             dtype=retrieve_parent_token.dtype,
         )
 
-    return out
+    return result
 
 
 def causal_conv1d_update_cpu(
