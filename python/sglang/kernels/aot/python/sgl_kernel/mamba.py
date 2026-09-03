@@ -89,41 +89,37 @@ def _causal_conv1d_update_cpu_verify(
     """Target-verify conv over a linear draft chain.
 
     With DFlash's chain metadata (``retrieve_next_token[t] == t + 1``, no
-    siblings) the Triton kernel's parent walk degenerates to a rolling window.
-    A conv is a sliding window rather than a recurrence, so the whole block goes
-    through the varlen forward kernel in one dispatch, and the per-token state
-    snapshots are just the width-1 windows of ``[initial_state, block]``.
+    siblings) the Triton kernel's parent walk degenerates to a rolling window,
+    so the block is just the decode kernel replayed token by token. The C++
+    kernel takes a VNNI-prepacked weight whose layout torch cannot convolve
+    with directly, so it has to do the arithmetic.
     """
-    batch, dim, seq_len = mixed_qkv.shape
-    width = conv_weights.size(-1)
+    seq_len = mixed_qkv.size(-1)
     cache_idx = conv_state_indices.to(torch.int64)
     window_idx = intermediate_state_indices.to(torch.int64)
 
-    # State after token t is the window ending at t, so shift by one.
-    extended = torch.cat([conv_states[cache_idx], mixed_qkv], dim=-1)
-    intermediate_conv_window[window_idx, :seq_len] = extended.unfold(-1, width - 1, 1)[
-        :, :, 1:
-    ].permute(0, 2, 1, 3)
+    # Roll a scratch copy so the real pool only sees the final state.
+    scratch = conv_states[cache_idx].contiguous()
+    step_state_indices = torch.arange(
+        cache_idx.numel(), dtype=torch.int32, device=mixed_qkv.device
+    )
 
-    # The kernel wants [dim, tokens] laid out dim-contiguous.
-    x = mixed_qkv.permute(0, 2, 1).reshape(batch * seq_len, dim).contiguous().t()
-    query_start_loc = torch.arange(
-        0, (batch + 1) * seq_len, seq_len, dtype=torch.int32, device=mixed_qkv.device
-    )
-    out = torch.ops.sgl_kernel.causal_conv1d_fwd_cpu(
-        x,
-        conv_weights,
-        bias,
-        conv_states,
-        query_start_loc,
-        conv_state_indices,
-        torch.ones(batch, dtype=torch.bool, device=mixed_qkv.device),
-        activation in ("silu", "swish"),
-        -1,
-        True,
-    )
-    # Keep the caller's transposed strides so out.transpose(1, 2) stays a view.
-    result = out.t().view(batch, seq_len, dim).transpose(1, 2)
+    result = torch.empty_like(mixed_qkv)
+    for t in range(seq_len):
+        result[:, :, t] = torch.ops.sgl_kernel.causal_conv1d_update_cpu(
+            mixed_qkv[:, :, t].contiguous(),
+            scratch,
+            conv_weights,
+            bias,
+            activation in ("silu", "swish"),
+            None,
+            step_state_indices,
+            -1,
+            True,
+        )
+        intermediate_conv_window[window_idx, t] = scratch
+
+    conv_states[cache_idx] = scratch
 
     if retrieve_parent_token is not None:
         # The Triton kernel fuses this; downstream GDN verify reads it.
