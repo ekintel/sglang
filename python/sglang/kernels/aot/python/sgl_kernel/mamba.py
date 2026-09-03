@@ -122,7 +122,8 @@ def _causal_conv1d_update_cpu_verify(
         -1,
         True,
     )
-    result = out.t().view(batch, seq_len, dim).permute(0, 2, 1).contiguous()
+    # Keep the caller's transposed strides so out.transpose(1, 2) stays a view.
+    result = out.t().view(batch, seq_len, dim).transpose(1, 2)
 
     if retrieve_parent_token is not None:
         # The Triton kernel fuses this; downstream GDN verify reads it.
