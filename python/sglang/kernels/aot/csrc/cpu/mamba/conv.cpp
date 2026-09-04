@@ -831,13 +831,16 @@ at::Tensor causal_conv1d_verify_cpu(
   auto packed_w = is_vnni ? weight : causal_conv1d_weight_pack(weight);
 
   TORCH_CHECK(x.dim() == 3, "causal_conv1d_verify_cpu: expect x to be 3D tensor.");
-  TORCH_CHECK(x.stride(-2) == 1 && x.stride(-1) == x.size(-2), "causal_conv1d_verify_cpu: expect x to be transposed.");
 
   int64_t batch = x.size(0);
   int64_t dim = x.size(1);
   int64_t seqlen = x.size(2);
   int64_t width = weight.size(-1);
   TORCH_CHECK(seqlen > 0, "causal_conv1d_verify_cpu: expect a non-empty draft block.");
+  // A one-token block never steps along the token axis, so its stride carries no information.
+  TORCH_CHECK(
+      x.stride(-2) == 1 && (seqlen == 1 || x.stride(-1) == dim),
+      "causal_conv1d_verify_cpu: expect x to be transposed.");
   TORCH_CHECK(x.stride(0) == seqlen * dim, "causal_conv1d_verify_cpu: expect x sequences to be packed back to back.");
 
   const auto scalar_type = x.scalar_type();

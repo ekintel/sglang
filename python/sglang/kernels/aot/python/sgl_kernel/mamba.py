@@ -98,8 +98,11 @@ def _causal_conv1d_update_cpu_verify(
 
     # gdn_backend hands over mixed_qkv.view(batch, steps, -1).transpose(1, 2),
     # and the kernel strides over tokens that way. Anything else has to be
-    # rebuilt in that layout first.
-    if mixed_qkv.stride(-2) != 1 or mixed_qkv.stride(-1) != mixed_qkv.size(-2):
+    # rebuilt in that layout first. A one-token block has no token stride to
+    # match, and transposing it would not change one either.
+    if mixed_qkv.stride(-2) != 1 or (
+        seq_len > 1 and mixed_qkv.stride(-1) != mixed_qkv.size(-2)
+    ):
         mixed_qkv = mixed_qkv.transpose(-1, -2).contiguous().transpose(-1, -2)
 
     # The rolling window the decode kernel keeps in registers already spans the
